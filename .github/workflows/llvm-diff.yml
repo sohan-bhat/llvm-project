@@ -1,0 +1,124 @@
+name: llvm-diff check
+on:
+  push:
+    branches: [ci-llvm-diff-tentative-match]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, fix, probe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+          sparse-checkout: |
+            llvm
+            cmake
+            third-party
+            libc
+            clang/tools/clang-format
+            .ci-llvm-diff
+      - name: Put the base source back
+        if: matrix.variant == 'base'
+        run: |
+          PATCH=$(git log --format=%H -1 --grep='^\[llvm-diff\]')
+          git checkout "$PATCH~1" -- llvm/tools/llvm-diff
+          git diff --cached --stat
+      - name: Mark which pass is running
+        if: matrix.variant == 'probe'
+        run: |
+          python3 - <<'PY'
+          p = 'llvm/tools/llvm-diff/lib/DifferenceEngine.cpp'
+          s = open(p).read()
+          a = '    // Unify everything in the block, non-tentatively this time.\n'
+          b = '  assert(TentativeValues.empty());\n'
+          assert s.count(a) == 1 and s.count(b) == 1
+          s = s.replace(a, '    errs() << "@first pass\\n";\n' + a).replace(b, '  errs() << "@block diff\\n";\n' + b)
+          open(p, 'w').write(s.replace('#include <utility>', '#include "llvm/Support/raw_ostream.h"\n#include <utility>'))
+          PY
+          git diff
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq ninja-build ccache lld
+          df -h / ; free -g ; nproc ; clang++ --version | head -1
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.variant }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.variant }}-
+            ccache-
+      - name: Configure
+        run: |
+          cmake -G Ninja -S llvm -B build -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_TARGETS_TO_BUILD=X86 \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DLLVM_USE_LINKER=lld -DLLVM_CCACHE_BUILD=ON \
+            -DLLVM_PARALLEL_LINK_JOBS=1 -DLLVM_ENABLE_WARNINGS=ON \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF
+      - name: Build
+        run: |
+          ninja -C build llvm-diff llvm-config FileCheck count not split-file
+          df -h / ; ccache -s
+      - name: New test
+        if: matrix.variant != 'probe'
+        id: newtest
+        continue-on-error: ${{ matrix.variant == 'base' }}
+        run: python3 build/bin/llvm-lit -v build/test/tools/llvm-diff --filter swapped-operands
+      - name: Base must fail the new test
+        if: matrix.variant == 'base'
+        run: test "${{ steps.newtest.outcome }}" = failure
+      - name: Whole llvm-diff test folder
+        if: matrix.variant != 'probe'
+        continue-on-error: ${{ matrix.variant == 'base' }}
+        run: python3 build/bin/llvm-lit -sv build/test/tools/llvm-diff
+      - name: Extra inputs
+        run: bash .ci-llvm-diff/extra.sh build/bin/llvm-diff
+      - name: Formatting
+        if: matrix.variant == 'fix'
+        run: |
+          pip install -q clang-format
+          clang-format --version
+          PATCH=$(git log --format=%H -1 --grep='^\[llvm-diff\]')
+          git -c core.quotepath=off diff -U0 "$PATCH~1" "$PATCH" -- '*.cpp' | python3 clang/tools/clang-format/clang-format-diff.py -p1 | tee fmt.txt
+          test ! -s fmt.txt && echo "formatting clean"
+      - name: Save the binary
+        run: cp build/bin/llvm-diff llvm-diff-${{ matrix.variant }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llvm-diff-${{ matrix.variant }}
+          path: llvm-diff-${{ matrix.variant }}
+          retention-days: 7
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            llvm/test/Transforms
+            llvm/test/CodeGen/X86
+            .ci-llvm-diff
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: |
+          chmod +x llvm-diff-base llvm-diff-fix llvm-diff-probe
+          ls /usr/lib/llvm-*/bin/llvm-diff || true
+      - name: Released build without assertions
+        run: |
+          B=$(ls /usr/lib/llvm-*/bin/llvm-diff 2>/dev/null | tail -1)
+          if [ -z "$B" ]; then sudo apt-get update -q; sudo apt-get install -yq llvm-18; B=/usr/lib/llvm-18/bin/llvm-diff; fi
+          $B --version | head -4
+          bash .ci-llvm-diff/extra.sh "$B"
+      - name: Compare base and fix on changed copies of LLVM's own tests
+        run: python3 -I .ci-llvm-diff/compare.py ./llvm-diff-base ./llvm-diff-fix ./llvm-diff-probe
